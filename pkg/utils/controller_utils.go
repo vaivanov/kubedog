@@ -3,6 +3,7 @@ package utils
 import (
 	"fmt"
 
+	v1alpha1 "github.com/argoproj/argo-rollouts/pkg/apis/rollouts/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -75,6 +76,12 @@ func ControllerAccessor(controller interface{}) ControllerMetadata {
 		}
 		w.labelSelector = c.Spec.Selector
 	case *batchv1.Job:
+		w.replicaSetTemplate = corev1.PodTemplateSpec{
+			ObjectMeta: c.Spec.Template.ObjectMeta,
+			Spec:       c.Spec.Template.Spec,
+		}
+		w.labelSelector = c.Spec.Selector
+	case *v1alpha1.Rollout:
 		w.replicaSetTemplate = corev1.PodTemplateSpec{
 			ObjectMeta: c.Spec.Template.ObjectMeta,
 			Spec:       c.Spec.Template.Spec,

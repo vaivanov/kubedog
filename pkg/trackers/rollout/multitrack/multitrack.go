@@ -20,6 +20,7 @@ import (
 	"github.com/werf/kubedog/pkg/tracker/debug"
 	"github.com/werf/kubedog/pkg/tracker/deployment"
 	"github.com/werf/kubedog/pkg/tracker/job"
+	"github.com/werf/kubedog/pkg/tracker/rollout"
 	"github.com/werf/kubedog/pkg/tracker/statefulset"
 	"github.com/werf/kubedog/pkg/trackers/rollout/multitrack/generic"
 	"github.com/werf/logboek/pkg/types"
@@ -56,6 +57,7 @@ type MultitrackSpecs struct {
 	DaemonSets   []MultitrackSpec
 	Jobs         []MultitrackSpec
 	Canaries     []MultitrackSpec
+	Rollouts     []MultitrackSpec
 	Generics     []*generic.Spec
 }
 
@@ -79,6 +81,11 @@ type MultitrackSpec struct {
 	// ShowLogsUntil             DeployCondition TODO
 
 	ShowServiceMessages bool
+
+	// StopOnPause stops tracking a Rollout when it enters the Paused state
+	// (e.g. a canary step with pause without duration). Useful when you want
+	// to manually verify traffic between canary steps before promoting.
+	StopOnPause bool
 }
 
 type MultitrackOptions struct {
@@ -128,8 +135,14 @@ func setDefaultSpecValues(spec *MultitrackSpec) {
 }
 
 func Multitrack(kube kubernetes.Interface, specs MultitrackSpecs, opts MultitrackOptions) error {
-	if len(specs.Deployments)+len(specs.StatefulSets)+len(specs.DaemonSets)+len(specs.Jobs)+len(specs.Canaries)+len(specs.Generics) == 0 {
+	if len(specs.Deployments)+len(specs.StatefulSets)+len(specs.DaemonSets)+len(specs.Jobs)+len(specs.Canaries)+len(specs.Rollouts)+len(specs.Generics) == 0 {
 		return nil
+	}
+
+	if len(specs.Rollouts) > 0 {
+		if opts.DynamicClient == nil {
+			return fmt.Errorf("dynamic K8s client should be specified if using Rollouts")
+		}
 	}
 
 	if len(specs.Generics) > 0 {
@@ -160,6 +173,9 @@ func Multitrack(kube kubernetes.Interface, specs MultitrackSpecs, opts Multitrac
 	}
 	for i := range specs.Canaries {
 		setDefaultCanarySpecValues(&specs.Canaries[i])
+	}
+	for i := range specs.Rollouts {
+		setDefaultSpecValues(&specs.Rollouts[i])
 	}
 	for _, spec := range specs.Generics {
 		spec.Init()
@@ -195,6 +211,12 @@ func Multitrack(kube kubernetes.Interface, specs MultitrackSpecs, opts Multitrac
 		TrackingCanaries:     make(map[string]*multitrackerResourceState),
 		CanariesStatuses:     make(map[string]canary.CanaryStatus),
 		PrevCanariesStatuses: make(map[string]canary.CanaryStatus),
+
+		RolloutsSpecs:        make(map[string]MultitrackSpec),
+		RolloutsContexts:     make(map[string]*multitrackerContext),
+		TrackingRollouts:     make(map[string]*multitrackerResourceState),
+		RolloutsStatuses:     make(map[string]rollout.RolloutStatus),
+		PrevRolloutsStatuses: make(map[string]rollout.RolloutStatus),
 
 		serviceMessagesByResource: make(map[string][]string),
 	}
@@ -314,6 +336,18 @@ func (mt *multitracker) Start(kube kubernetes.Interface, specs MultitrackSpecs, 
 		})
 	}
 
+	for _, spec := range specs.Rollouts {
+		mt.RolloutsContexts[spec.ResourceName] = newMultitrackerContext(opts.ParentContext)
+		mt.RolloutsSpecs[spec.ResourceName] = spec
+		mt.TrackingRollouts[spec.ResourceName] = newMultitrackerResourceState()
+
+		wg.Add(1)
+
+		go mt.runSpecTracker("rollout", spec, mt.RolloutsContexts[spec.ResourceName], &wg, mt.RolloutsContexts, doneChan, errorChan, func(spec MultitrackSpec, mtCtx *multitrackerContext) error {
+			return mt.TrackRollout(kube, spec, newMultitrackOptions(mtCtx.Context, opts.Timeout, opts.StatusProgressPeriod, opts.LogsFromTime, spec.IgnoreReadinessProbeFailsByContainerName))
+		})
+	}
+
 	for _, spec := range specs.Generics {
 		res := generic.NewResource(opts.ParentContext, spec, kube, opts.DynamicClient, opts.DiscoveryClient, opts.Mapper)
 		mt.GenericResources = append(mt.GenericResources, res)
@@ -420,6 +454,13 @@ func (mt *multitracker) applyTrackTerminationMode() error {
 		if shouldContinueTracking(name, mt.CanariesSpecs[name]) {
 			return nil
 		}
+		contextsToStop = append(contextsToStop, ctx)
+	}
+	for name, ctx := range mt.RolloutsContexts {
+		if shouldContinueTracking(name, mt.RolloutsSpecs[name]) {
+			return nil
+		}
+		debugMsg = append(debugMsg, fmt.Sprintf("will stop context for rollout %q", name))
 		contextsToStop = append(contextsToStop, ctx)
 	}
 	for _, res := range mt.GenericResources {
@@ -542,6 +583,12 @@ type multitracker struct {
 	CanariesStatuses     map[string]canary.CanaryStatus
 	PrevCanariesStatuses map[string]canary.CanaryStatus
 
+	RolloutsSpecs        map[string]MultitrackSpec
+	RolloutsContexts     map[string]*multitrackerContext
+	TrackingRollouts     map[string]*multitrackerResourceState
+	RolloutsStatuses     map[string]rollout.RolloutStatus
+	PrevRolloutsStatuses map[string]rollout.RolloutStatus
+
 	GenericResources []*generic.Resource
 
 	mux sync.Mutex
@@ -595,6 +642,7 @@ func (mt *multitracker) hasFailedTrackingResources() bool {
 		mt.TrackingStatefulSets,
 		mt.TrackingDaemonSets,
 		mt.TrackingJobs,
+		mt.TrackingRollouts,
 	} {
 		for _, state := range states {
 			if state.Status == resourceFailed {
@@ -644,6 +692,12 @@ func (mt *multitracker) formatFailedTrackingResourcesError() error {
 			continue
 		}
 		msgParts = append(msgParts, fmt.Sprintf("canary/%s failed: %s", name, state.FailedReason))
+	}
+	for name, state := range mt.TrackingRollouts {
+		if state.Status != resourceFailed {
+			continue
+		}
+		msgParts = append(msgParts, fmt.Sprintf("rollout/%s failed: %s", name, state.FailedReason))
 	}
 	for _, res := range mt.GenericResources {
 		if res.State.ResourceState() != generic.ResourceStateFailed {
@@ -831,6 +885,11 @@ func (mt *multitracker) getActiveResourcesNames() []string {
 	for name, state := range mt.TrackingJobs {
 		if state.Status == resourceActive {
 			activeResources = append(activeResources, fmt.Sprintf("job/%s", name))
+		}
+	}
+	for name, state := range mt.TrackingRollouts {
+		if state.Status == resourceActive {
+			activeResources = append(activeResources, fmt.Sprintf("rollout/%s", name))
 		}
 	}
 

@@ -181,6 +181,15 @@ func (mt *multitracker) displayFailedTrackingResourcesServiceMessages() {
 		mt.displayResourceServiceMessages("job", spec.ResourceName)
 	}
 
+	for name, state := range mt.TrackingRollouts {
+		if state.Status != resourceFailed {
+			continue
+		}
+
+		spec := mt.RolloutsSpecs[name]
+		mt.displayResourceServiceMessages("rollout", spec.ResourceName)
+	}
+
 	for _, res := range mt.GenericResources {
 		if res.State.ResourceState() != generic.ResourceStateFailed {
 			continue
@@ -247,6 +256,7 @@ func (mt *multitracker) displayStatusProgress() error {
 			mt.displayStatefulSetsStatusProgress()
 			mt.displayJobsProgress()
 			mt.displayCanariesProgress()
+			mt.displayRolloutsStatusProgress()
 			mt.displayGenericsStatusProgress()
 		})
 
@@ -280,6 +290,98 @@ func (mt *multitracker) displayCanariesProgress() {
 			tableChangesCount++
 			t.Row(resource, status.CanaryStatus.Phase, status.CanaryWeight, status.LastTransitionTime)
 		}
+	}
+
+	if tableChangesCount > 0 {
+		logboek.Context(context.Background()).Log(t.Render())
+	}
+}
+
+func (mt *multitracker) displayRolloutsStatusProgress() {
+	rolloutTableRatio := []float64{.35, .13, .21, .10, .10, .11}
+	t := utils.NewTable(rolloutTableRatio...)
+	t.SetWidth(logboek.Context(context.Background()).Streams().ContentWidth() - 1)
+	t.Header("ROLLOUT", "PHASE", "STEP", "REPLICAS", "AVAILABLE", "UP-TO-DATE")
+
+	resourcesNames := []string{}
+	for name := range mt.RolloutsSpecs {
+		resourcesNames = append(resourcesNames, name)
+	}
+	sort.Strings(resourcesNames)
+
+	var tableChangesCount int
+	for _, name := range resourcesNames {
+		prevStatus := mt.PrevRolloutsStatuses[name]
+		status := mt.RolloutsStatuses[name]
+		spec := mt.RolloutsSpecs[name]
+
+		if stillReady := prevStatus.IsReady && status.IsReady; stillReady {
+			continue
+		}
+
+		showProgress := status.StatusGeneration > prevStatus.StatusGeneration
+		disableWarningColors := spec.FailMode == IgnoreAndContinueDeployProcess
+
+		resource := formatResourceCaption(name, spec.FailMode, status.IsReady, status.IsFailed, true)
+
+		phase := "-"
+		if status.Phase != "" {
+			phase = string(status.Phase)
+		}
+
+		step := "-"
+		if status.CurrentStepDescription != "" {
+			step = status.CurrentStepDescription
+		} else if status.CurrentStepIndex != nil && status.TotalSteps > 0 {
+			step = fmt.Sprintf("%d/%d", *status.CurrentStepIndex, status.TotalSteps)
+		}
+
+		replicas := "-"
+		if status.ReplicasIndicator != nil {
+			replicas = status.ReplicasIndicator.FormatTableElem(prevStatus.ReplicasIndicator, indicators.FormatTableElemOptions{
+				ShowProgress:         showProgress,
+				DisableWarningColors: disableWarningColors,
+				WithTargetValue:      true,
+			})
+		}
+
+		available := "-"
+		if status.AvailableIndicator != nil {
+			available = status.AvailableIndicator.FormatTableElem(prevStatus.AvailableIndicator, indicators.FormatTableElemOptions{
+				ShowProgress:         showProgress,
+				DisableWarningColors: disableWarningColors,
+			})
+		}
+
+		uptodate := "-"
+		if status.UpToDateIndicator != nil {
+			uptodate = status.UpToDateIndicator.FormatTableElem(prevStatus.UpToDateIndicator, indicators.FormatTableElemOptions{
+				ShowProgress:         showProgress,
+				DisableWarningColors: disableWarningColors,
+			})
+		}
+
+		if status.IsFailed {
+			tableChangesCount++
+			t.Row(resource, phase, step, replicas, available, uptodate, formatResourceError(disableWarningColors, status.FailedReason))
+		} else {
+			tableChangesCount++
+			t.Row(resource, phase, step, replicas, available, uptodate)
+		}
+
+		if len(status.Pods) > 0 {
+			st, podTableChangesCount := mt.displayChildPodsStatusProgress(&t, prevStatus.Pods, status.Pods, status.NewPodsNames, spec.FailMode, showProgress, disableWarningColors)
+			tableChangesCount += podTableChangesCount
+			extraMsg := ""
+			if len(status.WaitingForMessages) > 0 {
+				tableChangesCount++
+				extraMsg += "---\n"
+				extraMsg += utils.BlueF("Waiting for: %s", strings.Join(status.WaitingForMessages, ", "))
+			}
+			st.Commit(extraMsg)
+		}
+
+		mt.PrevRolloutsStatuses[name] = status
 	}
 
 	if tableChangesCount > 0 {
